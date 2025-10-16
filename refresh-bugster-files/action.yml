@@ -1,0 +1,54 @@
+name: RefreshBugsterFiles
+description: Refresh documentation files in Bugster
+inputs:
+  signing:
+    required: true
+  url:
+    required: true
+  files:
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: mint
+      shell: bash
+      env:
+        SIGNING: ${{ inputs.signing }}
+      run: |
+        set -e
+        b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+        now=$(date -u +%s); exp=$((now + 600))  # 10 min TTL
+        H=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+        payload=$(jq -n \
+          --arg iss "github-actions" \
+          --arg aud "bugster3" \
+          --argjson iat $now \
+          --argjson exp $exp \
+          '{iss:$iss,aud:$aud,iat:$iat,exp:$exp,ci:true}')
+        P=$(printf '%s' "$payload" | b64url)
+        S=$(printf '%s' "$H.$P" | openssl dgst -sha256 -hmac "$SIGNING" -binary | b64url)
+        echo "token=$H.$P.$S" >> "$GITHUB_OUTPUT"
+
+    - name: Call Bugster for each file
+      shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        JWT: ${{ steps.mint.outputs.token }}
+        FILES: ${{ inputs.files }}
+      run: |
+        set -e
+        for changed_file in $FILES; do
+          if [[ "$changed_file" == *.md ]]; then
+            if [[ -f "$changed_file" ]]; then
+              echo "Processing $changed_file"
+              # Portable base64 without line wraps
+              content=$(base64 < "$changed_file" | tr -d '\n')
+              curl --fail-with-body -sS -X POST "$URL" \
+                -H "Authorization: Bearer $JWT" \
+                -H "Content-Type: application/json" \
+                --data "{\"filePath\":\"$changed_file\",\"content\":\"$content\"}"
+            else
+              echo "Skip missing file: $changed_file"
+            fi
+          fi
+        done
